@@ -11,3 +11,6 @@ service-account*.json
 __pycache__/
 work/
 ~$*
+
+# Local Gemini quota counter
+.kuota/

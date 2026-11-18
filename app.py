@@ -17,20 +17,42 @@ Catatan:
   GOOGLE_DRIVE_RULES_FOLDER_ID bersifat opsional; default memakai folder yang dikonfigurasi aplikasi.
 """
 
+import hashlib
 import html as htmllib
 from io import BytesIO
 import json
+import logging
 import os
 import random
 import re
+import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from datetime import datetime
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import streamlit as st
 from google import genai
 from google.genai import types
+
+from kuota_gemini import (
+    BATAS_MENIT,
+    KUOTA_HARIAN,
+    SERVER_SIBUK,
+    TIMEOUT,
+    AnalisisGagal,
+    CatatanAnalisis,
+    InfoGalat,
+    PencatatKuota,
+    ResponsKosong,
+    StatusKuota,
+    klasifikasi_galat,
+    periksa_pdf,
+)
+
+LOGGER = logging.getLogger("naval_architect_survey")
 
 try:
     from google.oauth2 import service_account
@@ -99,6 +121,18 @@ NAMA_FILE_ATURAN_DASAR = ("rules_dasar.pdf", "rules dasar.pdf")
 MAX_TOTAL_PDF_MB = 50
 MODEL_GEMINI = "gemini-3.8-flash"
 MAKS_PERCOBAAN_ANALISIS = 3
+# Batas permintaan harian. Tier gratis gemini-3.8-flash = 20; ubah lewat secret
+# GEMINI_BATAS_HARIAN bila memakai tier berbayar. Nilai ini otomatis diganti oleh
+# batas yang dilaporkan Google saat kuota habis.
+BATAS_HARIAN_DEFAULT = 20
+# Jeda bertahap saat server Gemini penuh. Jeda panjang menaikkan peluang berhasil,
+# sehingga lebih sedikit percobaan yang terbuang.
+JEDA_SERVER_SIBUK = (12, 30)
+# Setelah semua percobaan gagal karena server penuh, tahan analisis baru selama ini.
+TAHAN_SETELAH_SERVER_SIBUK = 90
+BATAS_TUNGGU_PER_MENIT = 65
+TIMEOUT_GEMINI_MS = 240_000
+UKURAN_CACHE_HASIL = 30
 GOOGLE_DRIVE_FOLDER_ID_DEFAULT = "150i6xh0X7JX_dQOHAKVnTIHY4tYZfwQr"
 GOOGLE_DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.readonly"]
 
@@ -724,14 +758,34 @@ persetujuan desain, atau pengganti inspeksi dan perhitungan oleh tenaga berwenan
 """.strip()
 
 
+def _jeda_sebelum_ulang(info: InfoGalat, percobaan: int) -> float | None:
+    """Detik tunggu sebelum percobaan berikutnya, atau None bila tidak layak dicoba ulang."""
+    if info.jenis == BATAS_MENIT:
+        tunggu = info.retry_detik if info.retry_detik is not None else 30
+        return tunggu + random.uniform(0.5, 2.0) if tunggu <= BATAS_TUNGGU_PER_MENIT else None
+    if info.jenis in (SERVER_SIBUK, TIMEOUT):
+        dasar = JEDA_SERVER_SIBUK[min(percobaan, len(JEDA_SERVER_SIBUK) - 1)]
+        return dasar + random.uniform(0, 4)
+    return None
+
+
 def analisis_dokumen(
     api_key: str,
     data_dokumen_pemeriksaan: bytes,
     data_dokumen_acuan: list[bytes],
     prompt: str,
-    saat_retry: Callable[[int, int, float], None] | None = None,
+    pencatat: PencatatKuota,
+    catatan: CatatanAnalisis,
+    saat_retry: Callable[[int, int, float, InfoGalat], None] | None = None,
 ) -> str:
-    client = genai.Client(api_key=api_key)
+    """Memanggil Gemini dengan percobaan ulang hemat kuota.
+
+    - Kuota harian habis, API key salah, atau dokumen ditolak: berhenti tanpa mencoba ulang.
+    - Batas per menit: tunggu sesuai retryDelay dari Google lalu coba lagi.
+    - Server penuh/timeout: tunggu bertahap (12 dtk, 30 dtk) sebelum mencoba lagi.
+    Setiap percobaan dicatat ke `pencatat` dan `catatan`.
+    """
+    client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=TIMEOUT_GEMINI_MS))
 
     parts = [
         types.Part.from_bytes(
@@ -752,25 +806,34 @@ def analisis_dokumen(
                 contents=parts,
             )
             if not response.text:
-                raise RuntimeError("Gemini tidak mengembalikan teks analisis.")
+                raise ResponsKosong("Gemini tidak mengembalikan teks analisis.")
+            pencatat.catat(MODEL_GEMINI, "ok")
+            catatan.percobaan.append("ok")
+            usage = getattr(response, "usage_metadata", None)
+            if usage is not None:
+                catatan.token_masuk = usage.prompt_token_count
+                catatan.token_keluar = (usage.candidates_token_count or 0) + (usage.thoughts_token_count or 0)
             return response.text
         except Exception as error:
-            pesan = str(error).upper()
-            sementara = any(
-                kode in pesan
-                for kode in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "408", "TIMEOUT")
-            )
-            percobaan_terakhir = percobaan == MAKS_PERCOBAAN_ANALISIS - 1
-            if not sementara or percobaan_terakhir:
-                raise
+            info = klasifikasi_galat(error)
+            detail = f"{type(error).__name__}: {error}"
+            LOGGER.warning("Gemini percobaan %d gagal (%s): %s", percobaan + 1, info.jenis, detail)
+            pencatat.catat(MODEL_GEMINI, info.jenis, info)
+            catatan.percobaan.append(info.jenis)
 
-            # 2, 4 detik + jitter kecil agar klien tidak melakukan retry serentak.
-            jeda = (2**(percobaan + 1)) + random.uniform(0, 0.75)
+            jeda = _jeda_sebelum_ulang(info, percobaan)
+            percobaan_terakhir = percobaan == MAKS_PERCOBAAN_ANALISIS - 1
+            kuota_tersisa = pencatat.status(MODEL_GEMINI).sisa > 0
+            if jeda is None or percobaan_terakhir or not kuota_tersisa:
+                if info.jenis in (SERVER_SIBUK, TIMEOUT):
+                    pencatat.jeda_server(MODEL_GEMINI, TAHAN_SETELAH_SERVER_SIBUK)
+                raise AnalisisGagal(info, detail) from error
+
             if saat_retry:
-                saat_retry(percobaan + 1, MAKS_PERCOBAAN_ANALISIS, jeda)
+                saat_retry(percobaan + 1, MAKS_PERCOBAAN_ANALISIS, jeda, info)
             time.sleep(jeda)
 
-    raise RuntimeError("Analisis tidak dapat dijalankan.")
+    raise AnalisisGagal(InfoGalat("lainnya", "Analisis tidak dapat dijalankan."))
 
 
 def ambil_api_key() -> str | None:
@@ -788,6 +851,112 @@ def ambil_rahasia(nama: str) -> str:
     except Exception:
         return ""
     return str(nilai_secret).strip()
+
+
+@st.cache_resource(show_spinner=False)
+def pencatat_kuota() -> PencatatKuota:
+    """Satu pencatat untuk semua sesi, agar hitungan kuota konsisten antar pengguna."""
+    try:
+        batas = int(ambil_rahasia("GEMINI_BATAS_HARIAN") or BATAS_HARIAN_DEFAULT)
+    except ValueError:
+        batas = BATAS_HARIAN_DEFAULT
+    return PencatatKuota(Path(__file__).resolve().parent / ".kuota" / "kuota_gemini.json", batas)
+
+
+@st.cache_resource(show_spinner=False)
+def cache_hasil() -> dict:
+    """Hasil analisis terbaru di memori server, agar analisis identik tidak memakai kuota lagi."""
+    return {"lock": threading.Lock(), "data": OrderedDict()}
+
+
+def kunci_cache(data_pdf: bytes, aturan: list[dict], prompt: str) -> str:
+    h = hashlib.sha256()
+    h.update(MODEL_GEMINI.encode())
+    h.update(hashlib.sha256(data_pdf).digest())
+    for file in aturan:
+        h.update(f"{file.get('id')}|{file.get('modifiedTime')}".encode())
+    h.update(prompt.encode())
+    return h.hexdigest()
+
+
+def ambil_dari_cache(kunci: str) -> str | None:
+    c = cache_hasil()
+    with c["lock"]:
+        hasil = c["data"].get(kunci)
+        if hasil is not None:
+            c["data"].move_to_end(kunci)
+        return hasil
+
+
+def simpan_ke_cache(kunci: str, hasil: str) -> None:
+    c = cache_hasil()
+    with c["lock"]:
+        c["data"][kunci] = hasil
+        c["data"].move_to_end(kunci)
+        while len(c["data"]) > UKURAN_CACHE_HASIL:
+            c["data"].popitem(last=False)
+
+
+def _sisa_waktu(target: datetime) -> str:
+    detik = max(0, int((target - datetime.now(target.tzinfo)).total_seconds()))
+    jam, menit = divmod(detik // 60, 60)
+    return f"{jam} jam {menit} menit" if jam else f"{menit} menit"
+
+
+SARAN_GALAT = {
+    KUOTA_HARIAN: "Tunggu hingga kuota direset, atau aktifkan billing (tier berbayar) di Google AI Studio.",
+    BATAS_MENIT: "Tunggu sekitar satu menit, lalu jalankan analisis kembali.",
+    SERVER_SIBUK: "Server Gemini sedang ramai. Coba lagi beberapa menit lagi; hasil yang sama tidak perlu diulang berkali-kali.",
+    TIMEOUT: "Coba lagi beberapa menit lagi, atau gunakan PDF yang lebih kecil.",
+    "kunci_api": "Hubungi administrator untuk memeriksa GEMINI_API_KEY.",
+    "permintaan_tidak_valid": "Periksa PDF: pastikan tidak rusak, tidak terkunci, dan berisi gambar yang terbaca.",
+    "respons_kosong": "Coba ubah lingkup pemeriksaan atau unggah PDF yang lebih jelas.",
+    "lainnya": "Coba lagi beberapa saat lagi. Bila berulang, hubungi administrator.",
+}
+
+
+def tampilkan_kartu_kuota(catatan: CatatanAnalisis, status: StatusKuota) -> None:
+    """Ringkasan kuota setelah setiap analisis, berhasil maupun gagal."""
+    with st.container(border=True):
+        if catatan.berhasil:
+            judul = "✅ Analisis berhasil" + (" (diambil dari cache)" if catatan.dari_cache else "")
+            st.markdown(f"**{judul}**")
+        else:
+            st.markdown(f"**❌ Analisis gagal: {catatan.pesan}**")
+
+        k1, k2, k3, k4 = st.columns(4)
+        if catatan.dari_cache:
+            k1.metric("Kuota dipakai analisis ini", "0", help="Dokumen dan pengaturan identik pernah dianalisis.")
+        else:
+            k1.metric(
+                "Kuota dipakai analisis ini",
+                str(catatan.kuota_dipakai),
+                help=f"{len(catatan.percobaan)} percobaan; {catatan.kuota_tidak_dipakai} ditolak sebelum diproses (tidak memakai kuota).",
+            )
+        k2.metric("Sisa kuota hari ini", f"{status.sisa} / {status.batas}", help=f"Terpakai {status.terpakai} permintaan (perkiraan).")
+        if catatan.token_masuk is not None:
+            k3.metric("Token", f"{(catatan.token_masuk or 0) + (catatan.token_keluar or 0):,}".replace(",", "."),
+                      help=f"Masuk {catatan.token_masuk:,} · keluar {catatan.token_keluar or 0:,}")
+        else:
+            k3.metric("Token", "—")
+        k4.metric("Reset kuota", status.reset.strftime("%H:%M WITA"), help=f"Dalam {_sisa_waktu(status.reset)}")
+
+        rincian = []
+        if not catatan.dari_cache and catatan.percobaan:
+            label = {"ok": "berhasil"}
+            rincian.append("Percobaan: " + " → ".join(label.get(p, p.replace("_", " ")) for p in catatan.percobaan))
+        if status.terblokir_hingga:
+            alasan = "kuota habis" if status.alasan_blokir == KUOTA_HARIAN else "server Gemini sedang penuh"
+            rincian.append(f"Analisis baru ditahan hingga {status.terblokir_hingga.strftime('%H:%M WITA')} ({alasan}).")
+        if not catatan.berhasil:
+            jenis = next((p for p in reversed(catatan.percobaan) if p != "ok"), "lainnya")
+            rincian.append(SARAN_GALAT.get(jenis, SARAN_GALAT["lainnya"]))
+        if rincian:
+            st.caption("  \n".join(rincian))
+        st.caption(
+            "Sisa kuota adalah perkiraan aplikasi karena Gemini tidak melaporkan sisa kuota secara langsung; "
+            "hitungan diselaraskan otomatis saat Google melaporkan kuota habis."
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -824,6 +993,8 @@ with st.sidebar:
         st.success("Ready to use", icon="✅")
     else:
         st.error("Gemini API key belum dikonfigurasi pada sistem web.")
+    # Diisi di akhir skrip agar selalu menampilkan hitungan terbaru.
+    slot_kuota_sidebar = st.empty()
 
     standar_pilihan = st.selectbox(
         "Standar acuan evaluasi",
@@ -996,11 +1167,17 @@ if melebihi_batas:
 
 judul_seksi("Jalankan Analisis")
 
+PENCATAT = pencatat_kuota()
+
 if st.button("🔍 Analisis Rancang Bangun", type="primary", use_container_width=True):
+    status_awal = PENCATAT.status(MODEL_GEMINI)
+    masalah_pdf = periksa_pdf(data_pdf) if data_pdf is not None else None
     if not api_key:
         st.warning("Gemini API key belum dikonfigurasi pada sistem. Hubungi administrator.")
     elif data_pdf is None:
         st.warning("Unggah dokumen PDF rancang bangun, LSA Plan, atau Fire Control Plan terlebih dahulu.")
+    elif masalah_pdf:
+        st.warning(f"{masalah_pdf} Analisis tidak dikirim, jadi kuota tidak terpakai.")
     elif not aturan_lengkap:
         st.warning("Aturan dasar dan PDF standar terpilih harus tersedia serta dapat diakses dari Google Drive.")
     elif not lingkup_pemeriksaan:
@@ -1026,42 +1203,82 @@ if st.button("🔍 Analisis Rancang Bangun", type="primary", use_container_width
             unggahan.name,
             NAMA_ATURAN_LIST,
         )
+        kunci = kunci_cache(data_pdf, ATURAN_DRIVE, prompt)
+        hasil_cache = ambil_dari_cache(kunci)
 
-        with st.spinner("Analyzing design..."):
-            status_retry = st.empty()
+        if hasil_cache is not None:
+            # Dokumen dan pengaturan identik sudah pernah dianalisis: tidak perlu memakai kuota.
+            st.session_state["hasil_analisis"] = hasil_cache
+            st.session_state["nama_dokumen"] = unggahan.name
+            st.session_state["catatan_kuota"] = CatatanAnalisis(berhasil=True, dari_cache=True)
+            st.rerun()
+        elif status_awal.terblokir_hingga is not None:
+            alasan = (
+                "Kuota analisis harian Gemini sudah habis."
+                if status_awal.alasan_blokir == KUOTA_HARIAN
+                else "Server Gemini baru saja penuh; analisis ditahan sebentar agar kuota tidak terbuang."
+            )
+            st.session_state["catatan_kuota"] = CatatanAnalisis(
+                berhasil=False,
+                pesan=f"{alasan} Coba lagi setelah {status_awal.terblokir_hingga.strftime('%H:%M WITA')} "
+                      f"(sekitar {_sisa_waktu(status_awal.terblokir_hingga)}). Permintaan tidak dikirim.",
+            )
+        elif status_awal.sisa <= 0:
+            st.session_state["catatan_kuota"] = CatatanAnalisis(
+                berhasil=False,
+                pesan=f"Perkiraan kuota hari ini sudah habis ({status_awal.terpakai}/{status_awal.batas}). "
+                      f"Kuota direset pukul {status_awal.reset.strftime('%H:%M WITA')}. Permintaan tidak dikirim.",
+            )
+        else:
+            catatan = CatatanAnalisis(berhasil=False)
+            with st.spinner("Analyzing design..."):
+                status_retry = st.empty()
 
-            def tampilkan_status_retry(percobaan_gagal: int, total: int, jeda: float) -> None:
-                status_retry.warning(
-                    "Layanan Gemini sedang padat. "
-                    f"Percobaan {percobaan_gagal}/{total} gagal; mencoba ulang dalam {jeda:.0f} detik..."
-                )
-
-            try:
-                DATA_ATURAN = [
-                    unduh_pdf_drive(str(file["id"]), str(file.get("modifiedTime", "")))
-                    for file in ATURAN_DRIVE
-                ]
-                hasil = analisis_dokumen(
-                    api_key,
-                    data_pdf,
-                    DATA_ATURAN,
-                    prompt,
-                    saat_retry=tampilkan_status_retry,
-                )
-                status_retry.empty()
-                st.session_state["hasil_analisis"] = hasil
-                st.session_state["nama_dokumen"] = unggahan.name
-                st.rerun()
-            except Exception as error:
-                status_retry.empty()
-                pesan_error = str(error)
-                if "503" in pesan_error or "UNAVAILABLE" in pesan_error.upper():
-                    st.error(
-                        "Gemini masih padat setelah percobaan ulang otomatis. "
-                        "Tunggu beberapa menit, lalu jalankan analisis kembali."
+                def tampilkan_status_retry(percobaan_gagal: int, total: int, jeda: float, info: InfoGalat) -> None:
+                    status_retry.warning(
+                        f"{info.pesan} Percobaan {percobaan_gagal}/{total} gagal; "
+                        f"mencoba ulang dalam {jeda:.0f} detik..."
                     )
-                else:
-                    st.error(f"Analisis gagal: {error}")
+
+                try:
+                    DATA_ATURAN = [
+                        unduh_pdf_drive(str(file["id"]), str(file.get("modifiedTime", "")))
+                        for file in ATURAN_DRIVE
+                    ]
+                except Exception as error:
+                    LOGGER.warning("Unduh aturan Drive gagal: %s", error)
+                    DATA_ATURAN = None
+                    catatan.pesan = "PDF aturan tidak dapat diunduh dari Google Drive. Permintaan ke Gemini tidak dikirim."
+
+                if DATA_ATURAN is not None:
+                    try:
+                        hasil = analisis_dokumen(
+                            api_key,
+                            data_pdf,
+                            DATA_ATURAN,
+                            prompt,
+                            PENCATAT,
+                            catatan,
+                            saat_retry=tampilkan_status_retry,
+                        )
+                        catatan.berhasil = True
+                        simpan_ke_cache(kunci, hasil)
+                        st.session_state["hasil_analisis"] = hasil
+                        st.session_state["nama_dokumen"] = unggahan.name
+                    except AnalisisGagal as gagal:
+                        catatan.pesan = gagal.info.pesan
+                        catatan.detail_teknis = gagal.detail
+                    except Exception as error:  # galat tak terduga di luar panggilan Gemini
+                        LOGGER.exception("Analisis gagal tak terduga")
+                        catatan.pesan = "Terjadi galat tak terduga di aplikasi."
+                        catatan.detail_teknis = str(error)
+                status_retry.empty()
+            st.session_state["catatan_kuota"] = catatan
+            if catatan.berhasil:
+                st.rerun()
+
+if "catatan_kuota" in st.session_state:
+    tampilkan_kartu_kuota(st.session_state["catatan_kuota"], PENCATAT.status(MODEL_GEMINI))
 
 if "hasil_analisis" in st.session_state:
     judul_seksi("Laporan Hasil Analisis AI")
@@ -1100,6 +1317,21 @@ if "hasil_analisis" in st.session_state:
         st.warning(
             "Fitur PDF membutuhkan ReportLab. Jalankan: py -m pip install reportlab",
             icon="⚠️",
+        )
+
+with slot_kuota_sidebar.container():
+    status_kuota = PENCATAT.status(MODEL_GEMINI)
+    st.subheader("Kuota Gemini Hari Ini")
+    st.progress(min(1.0, status_kuota.terpakai / max(1, status_kuota.batas)))
+    st.caption(
+        f"Terpakai **{status_kuota.terpakai}/{status_kuota.batas}** · sisa **{status_kuota.sisa}** (perkiraan)  \n"
+        f"Reset {status_kuota.reset.strftime('%d %b %H:%M WITA')} · {_sisa_waktu(status_kuota.reset)} lagi"
+    )
+    if status_kuota.terblokir_hingga:
+        st.warning(
+            ("Kuota habis" if status_kuota.alasan_blokir == KUOTA_HARIAN else "Server Gemini penuh")
+            + f": analisis ditahan hingga {status_kuota.terblokir_hingga.strftime('%H:%M WITA')}.",
+            icon="⏳",
         )
 
 render_html(
