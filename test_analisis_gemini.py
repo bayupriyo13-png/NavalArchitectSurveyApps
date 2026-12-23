@@ -10,8 +10,13 @@ import pytest
 import analisis_gemini as a
 from kuota_gemini import KUNCI_API, AnalisisGagal, CatatanAnalisis, PencatatKuota
 
-UTAMA, KEDUA, LITE = a.DAFTAR_MODEL
+UTAMA, KEDUA, LITE = 'model-utama', 'model-kedua', 'model-lite'
 JSON_KOSONG = '{"item": [], "temuan": [], "data_perlu_verifikasi": []}'
+
+
+@pytest.fixture(autouse=True)
+def tiga_model(monkeypatch):
+    monkeypatch.setattr(a, "DAFTAR_MODEL", (UTAMA, KEDUA, LITE))
 
 
 class Galat(Exception):
@@ -118,6 +123,29 @@ def item(kategori="PELAMPUNG_PENOLONG", x=0, tercetak=0, baca="JELAS"):
     )
 
 
+def baris_legend(kategori, keterangan, jumlah, kapasitas="-"):
+    return a.BarisLegend(simbol="", keterangan=keterangan, kapasitas_tercetak=kapasitas, kategori=kategori,
+                         jumlah_tercetak=jumlah, halaman=1, keterbacaan="JELAS")
+
+
+def cahaya_dua_putera(**ubah):
+    """Data yang tercetak pada SFCP kapal penumpang tradisional 20 m."""
+    tb = dict.fromkeys(a.TitleBlock.model_fields, "-") | {
+        "loa": "20,17 m", "lwl": "21,02 m", "kecepatan": "12 knot", "penumpang": "16 person", "awak": "4 person",
+    } | ubah
+    return a.HasilEkstraksi(title_block=a.TitleBlock(**tb), legend=[
+        baris_legend("APAR", "CO2 FIRE EXTINGHUISER", 2, "6,5 Kg"),
+        baris_legend("APAR", "DRYPOWDER FIRE EXTINGHUISER", 2, "9,0 Kg"),
+        baris_legend("PELAMPUNG_PENOLONG", "LIFE BUOY WITH 15 M LINE", 2),
+        baris_legend("PELAMPUNG_PENOLONG", "LIFE BUOY WITH  LIGHT", 2),
+        baris_legend("RAKIT_PENOLONG", "LIFE RAFT 20 PERSON", 2),
+        baris_legend("JAKET_PENOLONG", "LIFE JACKET WITH LAMP", 20),
+        baris_legend("ISYARAT_BAHAYA", "RED HAND FLARE", 4),
+        baris_legend("ISYARAT_BAHAYA", "PARACHUTE SIGNAL", 12),
+        baris_legend("ISYARAT_BAHAYA", "SMOKE SIGNAL", 2),
+    ])
+
+
 def test_hitung_item():
     hasil = a.hitung_item([
         item(x=100), item(x=102), item(x=300), item(x=500, baca="BURAM"),  # x=102 duplikat x=100
@@ -137,8 +165,7 @@ def test_status_verifikasi(jelas, buram, status):
 
 
 def test_selisih_dengan_legend_perlu_verifikasi():
-    legend = [a.BarisLegend(simbol="o", keterangan="LIFEBUOY", kategori="PELAMPUNG_PENOLONG",
-                            jumlah_tercetak=8, halaman=1, keterbacaan="JELAS")]
+    legend = [baris_legend("PELAMPUNG_PENOLONG", "LIFEBUOY", 8)]
     daftar = [item(x=n * 50) for n in range(6)]
     baris, = a.verifikasi_jumlah(daftar, {"PELAMPUNG_PENOLONG": a.Ambang(6, "uji")}, legend)
     assert baris.status == "PERLU VERIFIKASI"
@@ -198,3 +225,59 @@ def test_kapasitas_bukan_jumlah(label, tercetak, jumlah):
 ])
 def test_peringatan_klm_untuk_kapal_penumpang(standar, jenis, ada):
     assert bool(a.peringatan_lingkup(standar, *jenis)) is ada
+
+
+def test_periksa_ketentuan_kapal_tradisional():
+    status = {p.nama: p.status for p in a.periksa_ketentuan("Penumpang Tradisional", cahaya_dua_putera(), 20)}
+    assert {n for n, s in status.items() if s == "TIDAK SESUAI"} == {
+        "LWL terhadap LOA", "Kecepatan", "Jenis APAR", "Tali pelampung penolong",
+    }
+    assert {n for n, s in status.items() if s == "SESUAI"} == {
+        "Jumlah pelayar", "Kapasitas rakit penolong", "Smoke signal", "Red hand flare", "Parachute signal",
+    }
+
+
+def test_data_tak_terbaca_tidak_dianggap_sesuai():
+    ekstraksi = cahaya_dua_putera(kecepatan=a.PERLU_VERIFIKASI, penumpang=a.PERLU_VERIFIKASI)
+    status = {p.nama: p.status for p in a.periksa_ketentuan("Penumpang Tradisional", ekstraksi)}
+    assert status["Kecepatan"] == status["Kapasitas rakit penolong"] == a.PERLU_VERIFIKASI
+
+
+def test_ketentuan_tradisional_tidak_dipakai_untuk_standar_lain():
+    assert [p.nama for p in a.periksa_ketentuan("NCVS", cahaya_dua_putera())] == ["LWL terhadap LOA"]
+
+
+def test_jumlah_di_legend_di_bawah_minimum():
+    legend = [baris_legend("JAKET_PENOLONG", "LIFE JACKET", 20)]
+    ambang = {"JAKET_PENOLONG": a.Ambang(25, "uji")}
+    for daftar in ([], [item("JAKET_PENOLONG", tercetak=28)]):
+        assert a.verifikasi_jumlah(daftar, ambang, legend)[0].status == "KURANG DI LEGEND"
+
+
+def test_pembacaan_tidak_lengkap():
+    ekstraksi = cahaya_dua_putera()
+    hilang, buruk = a.tak_ditemukan_di_denah(ekstraksi, [item("APAR")])
+    assert buruk and len(hilang) == 4
+    hilang, buruk = a.tak_ditemukan_di_denah(
+        ekstraksi, [item(k) for k in ("APAR", "PELAMPUNG_PENOLONG", "JAKET_PENOLONG", "ISYARAT_BAHAYA")]
+    )
+    assert hilang == ["RAKIT_PENOLONG"] and not buruk
+
+
+def test_laporan_memuat_peringatan_pembacaan():
+    ekstraksi = cahaya_dua_putera()
+    kosong = a.HasilPencocokan(item=[], temuan=[], data_perlu_verifikasi=[])
+    laporan = a.susun_laporan(ekstraksi, kosong, [], 20.17, {}, "", a.periksa_ketentuan("Tradisional", ekstraksi, 20))
+    assert "PEMBACAAN TIDAK LENGKAP" in laporan and "| Kecepatan | 12 knot | Maksimal 10 knot | TIDAK SESUAI |" in laporan
+
+
+def test_teks_gambar_beserta_posisi():
+    from io import BytesIO
+
+    from reportlab.pdfgen import canvas
+    data = BytesIO()
+    c = canvas.Canvas(data, pagesize=(1000, 500))
+    c.drawString(250, 400, "X10")
+    c.save()
+    assert a.teks_gambar(data.getvalue()) == "h1 y=200 x=250: X10"
+    assert a.teks_gambar(b"bukan pdf") == ""

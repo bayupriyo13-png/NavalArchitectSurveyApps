@@ -45,11 +45,14 @@ from analisis_gemini import (
     baca_teks_pdf,
     buat_klien,
     jalankan_dua_tahap,
+    jumlah_orang,
     nama_kategori,
     peringatan_lingkup,
+    periksa_ketentuan,
     siapkan_aturan,
     siapkan_aturan_markdown,
     susun_laporan,
+    tak_ditemukan_di_denah,
     verifikasi_jumlah,
 )
 from kuota_gemini import (
@@ -893,7 +896,7 @@ with st.sidebar:
         min_value=0,
         value=0,
         step=1,
-        help="Penumpang dan awak. Dipakai untuk menghitung minimum jaket penolong. Isi 0 bila belum diketahui.",
+        help="Penumpang dan awak. Dipakai untuk menghitung minimum jaket dan rakit penolong. Isi 0 untuk memakai angka pada gambar.",
     )
 
     if standar_pilihan == "Custom":
@@ -1132,7 +1135,9 @@ if st.button("🔍 Analisis Rancang Bangun", type="primary", width="stretch"):
                             "ekstraksi": ekstraksi, "pencocokan": pencocokan,
                             "model_aktif": dict(catatan.model_aktif),
                         }
-                        simpan_ke_cache(kunci, hasil)
+                        # Pembacaan yang tidak lengkap tidak disimpan, agar klik berikutnya membaca ulang.
+                        if not tak_ditemukan_di_denah(ekstraksi, pencocokan.item)[1]:
+                            simpan_ke_cache(kunci, hasil)
                         st.session_state["hasil"] = {**hasil, "meta": meta}
                     except AnalisisGagal as gagal:
                         catatan.pesan = gagal.info.pesan
@@ -1158,12 +1163,23 @@ if "hasil" in st.session_state:
     ekstraksi: HasilEkstraksi = hasil["ekstraksi"]
     pencocokan: HasilPencocokan = hasil["pencocokan"]
 
+    hilang, tidak_lengkap = tak_ditemukan_di_denah(ekstraksi, pencocokan.item)
+    if tidak_lengkap:
+        st.error(
+            f"**PEMBACAAN TIDAK LENGKAP.** Ada di legend, tetapi tidak ditemukan di denah: "
+            f"{', '.join(map(nama_kategori, hilang))}. Jangan pakai jumlah di laporan ini sebelum dicocokkan "
+            "dengan gambar. Klik analisis lagi untuk membaca ulang (memakai kuota)."
+        )
+
     judul_seksi("Ambang Minimum Aturan")
     st.caption(
         "Jumlah minimum yang dibandingkan dengan hasil baca gambar. Sesuaikan atau tambah baris dari aturan "
         "yang berlaku; perbandingan dihitung ulang tanpa memakai kuota."
     )
-    bawaan = ambang_bawaan(meta["standar"], meta["jenis_kapal"], meta["loa_meter"], meta["pelayar"])
+    pelayar_gambar, penumpang_gambar = jumlah_orang(ekstraksi)
+    bawaan = ambang_bawaan(
+        meta["standar"], meta["jenis_kapal"], meta["loa_meter"], meta["pelayar"] or pelayar_gambar, penumpang_gambar
+    )
     baris_ambang = [{"Kategori": k, "Minimum": a.minimum, "Dasar aturan": a.dasar} for k, a in bawaan.items()]
     baris_ambang += [
         {"Kategori": k, "Minimum": None, "Dasar aturan": ""}
@@ -1190,6 +1206,7 @@ if "hasil" in st.session_state:
     laporan = susun_laporan(
         ekstraksi, pencocokan, verifikasi, meta["loa_meter"], hasil["model_aktif"],
         peringatan_lingkup(meta["standar"], meta["jenis_kapal"], ekstraksi.title_block.tipe_kapal),
+        periksa_ketentuan(meta["standar"], ekstraksi, meta["pelayar"]),
     )
 
     judul_seksi("Laporan Hasil Analisis AI")
