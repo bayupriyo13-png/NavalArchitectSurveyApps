@@ -2,7 +2,7 @@
 Naval Architect Survey Apps — Futuristic Edition
 
 Instalasi:
-    pip install streamlit google-genai reportlab
+    pip install -r requirements.txt
 
 Menjalankan aplikasi:
     streamlit run app.py
@@ -13,6 +13,7 @@ Catatan:
   * rules dasar.pdf atau rules_dasar.pdf -> dipakai pada SETIAP analisis (wajib ada).
   * PDF aturan per standar -> hanya dipakai bila standarnya dipilih. Lihat
     NAMA_FILE_STANDAR di bawah untuk nama file yang digunakan.
+  * File .md bernama sama (misalnya kapal_layar_motor.md) dipakai lebih dulu daripada PDF-nya.
 - Environment deployment yang wajib: GEMINI_API_KEY dan GOOGLE_SERVICE_ACCOUNT_JSON.
   GOOGLE_DRIVE_RULES_FOLDER_ID bersifat opsional; default memakai folder yang dikonfigurasi aplikasi.
 """
@@ -23,20 +24,33 @@ from io import BytesIO
 import json
 import logging
 import os
-import random
 import re
 import threading
-import time
 from collections import OrderedDict
-from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import streamlit as st
-from google import genai
-from google.genai import types
 
+from analisis_gemini import (
+    DAFTAR_MODEL,
+    KATEGORI,
+    VERSI_ANALISIS,
+    Ambang,
+    HasilEkstraksi,
+    HasilPencocokan,
+    SumberAturan,
+    ambang_bawaan,
+    baca_teks_pdf,
+    buat_klien,
+    jalankan_dua_tahap,
+    nama_kategori,
+    siapkan_aturan,
+    siapkan_aturan_markdown,
+    susun_laporan,
+    verifikasi_jumlah,
+)
 from kuota_gemini import (
     BATAS_MENIT,
     KUOTA_HARIAN,
@@ -44,11 +58,8 @@ from kuota_gemini import (
     TIMEOUT,
     AnalisisGagal,
     CatatanAnalisis,
-    InfoGalat,
     PencatatKuota,
-    ResponsKosong,
     StatusKuota,
-    klasifikasi_galat,
     periksa_pdf,
 )
 
@@ -119,19 +130,10 @@ NAMA_FILE_STANDAR = {
 NAMA_ATURAN_DASAR = "rules_dasar.pdf"
 NAMA_FILE_ATURAN_DASAR = ("rules_dasar.pdf", "rules dasar.pdf")
 MAX_TOTAL_PDF_MB = 50
-MODEL_GEMINI = "gemini-3.8-flash"
-MAKS_PERCOBAAN_ANALISIS = 3
-# Batas permintaan harian. Tier gratis gemini-3.8-flash = 20; ubah lewat secret
+# Perkiraan batas permintaan harian per model (satu analisis = 2 permintaan). Ubah lewat secret
 # GEMINI_BATAS_HARIAN bila memakai tier berbayar. Nilai ini otomatis diganti oleh
 # batas yang dilaporkan Google saat kuota habis.
 BATAS_HARIAN_DEFAULT = 20
-# Jeda bertahap saat server Gemini penuh. Jeda panjang menaikkan peluang berhasil,
-# sehingga lebih sedikit percobaan yang terbuang.
-JEDA_SERVER_SIBUK = (12, 30)
-# Setelah semua percobaan gagal karena server penuh, tahan analisis baru selama ini.
-TAHAN_SETELAH_SERVER_SIBUK = 90
-BATAS_TUNGGU_PER_MENIT = 65
-TIMEOUT_GEMINI_MS = 240_000
 UKURAN_CACHE_HASIL = 30
 GOOGLE_DRIVE_FOLDER_ID_DEFAULT = "150i6xh0X7JX_dQOHAKVnTIHY4tYZfwQr"
 GOOGLE_DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.readonly"]
@@ -199,20 +201,21 @@ def _layanan_drive():
 
 @st.cache_data(ttl=600, show_spinner=False)
 def daftar_pdf_drive(folder_id: str) -> list[dict]:
-    """Daftar metadata PDF langsung dari folder Google Drive private."""
+    """Daftar metadata aturan (.pdf dan .md) langsung dari folder Google Drive private."""
     layanan = _layanan_drive()
     hasil: list[dict] = []
     page_token = None
     while True:
         respons = layanan.files().list(
-            q=(f"'{folder_id}' in parents and trashed = false and mimeType = 'application/pdf'"),
+            q=f"'{folder_id}' in parents and trashed = false",
             fields="nextPageToken, files(id,name,mimeType,modifiedTime,size,md5Checksum)",
             pageSize=1000,
             pageToken=page_token,
             supportsAllDrives=True,
             includeItemsFromAllDrives=True,
         ).execute()
-        hasil.extend(respons.get("files", []))
+        # Disaring dari nama, karena Drive memberi tipe yang berbeda-beda untuk file .md.
+        hasil.extend(f for f in respons.get("files", []) if str(f["name"]).lower().endswith((".pdf", ".md")))
         page_token = respons.get("nextPageToken")
         if not page_token:
             return hasil
@@ -236,26 +239,32 @@ def indeks_pdf_drive(daftar_file: list[dict]) -> dict[str, dict]:
     return {str(file["name"]).casefold(): file for file in daftar_file}
 
 
+def cari_aturan(indeks_file: dict[str, dict], nama_pdf: str) -> dict | None:
+    """Mencari file aturan. Versi .md didahulukan karena teksnya lebih bersih daripada hasil scan."""
+    nama = nama_pdf.casefold()
+    return indeks_file.get(nama.removesuffix(".pdf") + ".md") or indeks_file.get(nama)
+
+
 def aturan_drive_terpilih(indeks_file: dict[str, dict], standar_nama: str) -> tuple[list[dict], bool, bool]:
     """Menyusun urutan aturan: rules dasar selalu lebih dahulu, lalu aturan standar pilihan."""
     aturan: list[dict] = []
-    dasar = next((indeks_file.get(nama.casefold()) for nama in NAMA_FILE_ATURAN_DASAR), None)
+    dasar = next(filter(None, (cari_aturan(indeks_file, nama) for nama in NAMA_FILE_ATURAN_DASAR)), None)
     if dasar:
         aturan.append(dasar)
 
     perlu_standar = standar_nama in NAMA_FILE_STANDAR
     if perlu_standar:
-        standar = indeks_file.get(NAMA_FILE_STANDAR[standar_nama].casefold())
+        standar = cari_aturan(indeks_file, NAMA_FILE_STANDAR[standar_nama])
         if standar:
             aturan.append(standar)
     return aturan, dasar is not None, (not perlu_standar) or len(aturan) > 1
 
 
 def standar_dengan_pdf(indeks_file: dict[str, dict]) -> list[str]:
-    """Hanya tampilkan standar yang PDF acuannya benar-benar tersedia di Drive."""
+    """Hanya tampilkan standar yang file acuannya benar-benar tersedia di Drive."""
     return [
         nama for nama, nama_file in NAMA_FILE_STANDAR.items()
-        if nama_file.casefold() in indeks_file
+        if cari_aturan(indeks_file, nama_file)
     ]
 
 CHECKLIST_LSA = """
@@ -689,153 +698,6 @@ def buat_laporan_pdf(
     return buffer.getvalue()
 
 
-# ---------------------------------------------------------------------------
-# Logika inti (tidak diubah)
-# ---------------------------------------------------------------------------
-
-def buat_prompt(
-    standar_nama: str,
-    standar_teks: str,
-    lingkup_pemeriksaan: list[str],
-    aturan_tambahan: str,
-    jenis_kapal: str,
-    loa_meter: float,
-    gt: float,
-    nama_dokumen_pemeriksaan: str,
-    nama_dokumen_acuan: list[str],
-) -> str:
-    return f"""
-Anda adalah Marine Surveyor dan Naval Architect senior. Analisis dokumen PDF rancang
-bangun kapal yang diberikan. Gunakan bahasa Indonesia profesional, jelas, dan praktis.
-
-Standar acuan: {standar_nama}
-Konteks standar/acuan: {standar_teks}
-Lingkup pemeriksaan: {", ".join(lingkup_pemeriksaan)}
-Profil kapal dari pengguna: jenis kapal = {jenis_kapal}; LOA = {loa_meter:.2f} m; GT = {gt:.2f}.
-Dokumen utama yang diperiksa: {nama_dokumen_pemeriksaan}
-Dokumen aturan/acuan tambahan: {", ".join(nama_dokumen_acuan) or "Tidak ada."}
-Aturan/kriteria tambahan: {aturan_tambahan or "Tidak ada."}
-
-Lakukan hal berikut:
-1. Identifikasi jenis dokumen PDF, nomor/revisi bila terbaca, halaman yang relevan,
-   dan bagian kapal yang benar-benar terlihat. Jika tidak cukup jelas, nyatakan batasannya.
-   Jangan mengarang dimensi, klaim kepatuhan, atau item yang tidak terlihat.
-2. Nilai tata letak: pembagian ruang/dek, akses, jalur evakuasi yang tampak,
-   visibilitas, area kerja, dan keselamatan operasional.
-3. Nilai proporsi desain: hubungan lambung, bangunan atas, freeboard, bukaan,
-   stabilitas secara indikatif, serta kelayakan konstruksi visual.
-4. Berikan temuan dengan prioritas KRITIS, TINGGI, SEDANG, atau RENDAH.
-   Untuk setiap temuan, jelaskan alasan, dampak, dan rekomendasi perbaikan.
-5. Buat daftar data yang diperlukan sebelum persetujuan desain, seperti GA plan,
-   lines plan, hydrostatics, stability booklet, scantling calculation,
-   arrangement keselamatan, dan spesifikasi material.
-6. Perlakukan jenis kapal, LOA, dan GT sebagai data masukan pengguna. Cocokkan dengan
-   dokumen bila dapat dilakukan; apabila berbeda atau tidak terbaca, tandai "Perlu verifikasi".
-7. PDF pertama adalah dokumen utama yang diperiksa. PDF setelahnya adalah dokumen aturan/acuan,
-   sesuai urutan pada daftar "Dokumen aturan/acuan" di atas: file aturan dasar adalah aturan
-   yang berlaku untuk SEMUA analisis, sedangkan PDF lainnya adalah aturan khusus untuk
-   standar acuan yang dipilih. Saat menggunakan aturan dari PDF acuan, sebutkan nama dokumen,
-   nomor klausul dan halaman bila terbaca. Jika klausul/halaman tidak terbaca, tulis
-   "Perlu verifikasi"; jangan mengarang referensi atau menyatakan kepatuhan formal.
-8. Evaluasi HANYA terhadap aturan dasar dan standar acuan yang dipilih di
-   atas. Jangan menggunakan, membandingkan, atau mengutip standar/aturan lain di luar itu, dan
-   abaikan bagian dokumen yang tidak relevan dengan standar dan lingkup pemeriksaan.
-
-Gunakan format Markdown berikut:
-
-## Ringkasan Eksekutif
-## Bukti dari Dokumen
-## Temuan dan Rekomendasi
-
-Buat tabel dengan kolom:
-Prioritas | Item | Bukti/Halaman | Status (Terverifikasi visual/Perlu verifikasi/Tidak terlihat) | Risiko | Rekomendasi
-
-## Data yang Perlu Diverifikasi
-## Batasan Penilaian
-
-Penting: ini adalah telaah awal berbasis dokumen PDF, bukan sertifikasi kelas,
-persetujuan desain, atau pengganti inspeksi dan perhitungan oleh tenaga berwenang.
-""".strip()
-
-
-def _jeda_sebelum_ulang(info: InfoGalat, percobaan: int) -> float | None:
-    """Detik tunggu sebelum percobaan berikutnya, atau None bila tidak layak dicoba ulang."""
-    if info.jenis == BATAS_MENIT:
-        tunggu = info.retry_detik if info.retry_detik is not None else 30
-        return tunggu + random.uniform(0.5, 2.0) if tunggu <= BATAS_TUNGGU_PER_MENIT else None
-    if info.jenis in (SERVER_SIBUK, TIMEOUT):
-        dasar = JEDA_SERVER_SIBUK[min(percobaan, len(JEDA_SERVER_SIBUK) - 1)]
-        return dasar + random.uniform(0, 4)
-    return None
-
-
-def analisis_dokumen(
-    api_key: str,
-    data_dokumen_pemeriksaan: bytes,
-    data_dokumen_acuan: list[bytes],
-    prompt: str,
-    pencatat: PencatatKuota,
-    catatan: CatatanAnalisis,
-    saat_retry: Callable[[int, int, float, InfoGalat], None] | None = None,
-) -> str:
-    """Memanggil Gemini dengan percobaan ulang hemat kuota.
-
-    - Kuota harian habis, API key salah, atau dokumen ditolak: berhenti tanpa mencoba ulang.
-    - Batas per menit: tunggu sesuai retryDelay dari Google lalu coba lagi.
-    - Server penuh/timeout: tunggu bertahap (12 dtk, 30 dtk) sebelum mencoba lagi.
-    Setiap percobaan dicatat ke `pencatat` dan `catatan`.
-    """
-    client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=TIMEOUT_GEMINI_MS))
-
-    parts = [
-        types.Part.from_bytes(
-            data=data_dokumen_pemeriksaan,
-            mime_type="application/pdf",
-        )
-    ]
-    parts.extend(
-        types.Part.from_bytes(data=data_pdf, mime_type="application/pdf")
-        for data_pdf in data_dokumen_acuan
-    )
-    parts.append(prompt)
-
-    for percobaan in range(MAKS_PERCOBAAN_ANALISIS):
-        try:
-            response = client.models.generate_content(
-                model=MODEL_GEMINI,
-                contents=parts,
-            )
-            if not response.text:
-                raise ResponsKosong("Gemini tidak mengembalikan teks analisis.")
-            pencatat.catat(MODEL_GEMINI, "ok")
-            catatan.percobaan.append("ok")
-            usage = getattr(response, "usage_metadata", None)
-            if usage is not None:
-                catatan.token_masuk = usage.prompt_token_count
-                catatan.token_keluar = (usage.candidates_token_count or 0) + (usage.thoughts_token_count or 0)
-            return response.text
-        except Exception as error:
-            info = klasifikasi_galat(error)
-            detail = f"{type(error).__name__}: {error}"
-            LOGGER.warning("Gemini percobaan %d gagal (%s): %s", percobaan + 1, info.jenis, detail)
-            pencatat.catat(MODEL_GEMINI, info.jenis, info)
-            catatan.percobaan.append(info.jenis)
-
-            jeda = _jeda_sebelum_ulang(info, percobaan)
-            percobaan_terakhir = percobaan == MAKS_PERCOBAAN_ANALISIS - 1
-            kuota_tersisa = pencatat.status(MODEL_GEMINI).sisa > 0
-            if jeda is None or percobaan_terakhir or not kuota_tersisa:
-                if info.jenis in (SERVER_SIBUK, TIMEOUT):
-                    pencatat.jeda_server(MODEL_GEMINI, TAHAN_SETELAH_SERVER_SIBUK)
-                raise AnalisisGagal(info, detail) from error
-
-            if saat_retry:
-                saat_retry(percobaan + 1, MAKS_PERCOBAAN_ANALISIS, jeda, info)
-            time.sleep(jeda)
-
-    raise AnalisisGagal(InfoGalat("lainnya", "Analisis tidak dapat dijalankan."))
-
-
 def ambil_api_key() -> str | None:
     """Mengambil API key dari environment atau Streamlit Secrets tanpa menampilkannya di UI."""
     return ambil_rahasia("GEMINI_API_KEY") or None
@@ -869,17 +731,20 @@ def cache_hasil() -> dict:
     return {"lock": threading.Lock(), "data": OrderedDict()}
 
 
-def kunci_cache(data_pdf: bytes, aturan: list[dict], prompt: str) -> str:
-    h = hashlib.sha256()
-    h.update(MODEL_GEMINI.encode())
-    h.update(hashlib.sha256(data_pdf).digest())
-    for file in aturan:
-        h.update(f"{file.get('id')}|{file.get('modifiedTime')}".encode())
-    h.update(prompt.encode())
+def kunci_cache(*bagian: str | bytes) -> str:
+    h = hashlib.sha256(VERSI_ANALISIS.encode())
+    for b in bagian:
+        h.update(hashlib.sha256(b if isinstance(b, bytes) else b.encode()).digest())
     return h.hexdigest()
 
 
-def ambil_dari_cache(kunci: str) -> str | None:
+@st.cache_data(ttl=3600, show_spinner=False)
+def teks_pdf_drive(file_id: str, modified_time: str) -> list[str]:
+    """Teks per halaman PDF aturan; disimpan karena membaca ratusan halaman butuh waktu."""
+    return baca_teks_pdf(unduh_pdf_drive(file_id, modified_time))
+
+
+def ambil_dari_cache(kunci: str):
     c = cache_hasil()
     with c["lock"]:
         hasil = c["data"].get(kunci)
@@ -888,7 +753,7 @@ def ambil_dari_cache(kunci: str) -> str | None:
         return hasil
 
 
-def simpan_ke_cache(kunci: str, hasil: str) -> None:
+def simpan_ke_cache(kunci: str, hasil) -> None:
     c = cache_hasil()
     with c["lock"]:
         c["data"][kunci] = hasil
@@ -906,7 +771,7 @@ def _sisa_waktu(target: datetime) -> str:
 SARAN_GALAT = {
     KUOTA_HARIAN: "Tunggu hingga kuota direset, atau aktifkan billing (tier berbayar) di Google AI Studio.",
     BATAS_MENIT: "Tunggu sekitar satu menit, lalu jalankan analisis kembali.",
-    SERVER_SIBUK: "Server Gemini sedang ramai. Coba lagi beberapa menit lagi; hasil yang sama tidak perlu diulang berkali-kali.",
+    SERVER_SIBUK: "Semua model cadangan juga sedang ramai. Coba lagi beberapa menit lagi; tahap yang sudah berhasil tidak diulang.",
     TIMEOUT: "Coba lagi beberapa menit lagi, atau gunakan PDF yang lebih kecil.",
     "kunci_api": "Hubungi administrator untuk memeriksa GEMINI_API_KEY.",
     "permintaan_tidak_valid": "Periksa PDF: pastikan tidak rusak, tidak terkunci, dan berisi gambar yang terbaca.",
@@ -933,7 +798,7 @@ def tampilkan_kartu_kuota(catatan: CatatanAnalisis, status: StatusKuota) -> None
                 str(catatan.kuota_dipakai),
                 help=f"{len(catatan.percobaan)} percobaan; {catatan.kuota_tidak_dipakai} ditolak sebelum diproses (tidak memakai kuota).",
             )
-        k2.metric("Sisa kuota hari ini", f"{status.sisa} / {status.batas}", help=f"Terpakai {status.terpakai} permintaan (perkiraan).")
+        k2.metric("Sisa kuota hari ini", f"{status.sisa} / {status.batas}", help=f"Untuk {status.model}. Terpakai {status.terpakai} permintaan (perkiraan).")
         if catatan.token_masuk is not None:
             k3.metric("Token", f"{(catatan.token_masuk or 0) + (catatan.token_keluar or 0):,}".replace(",", "."),
                       help=f"Masuk {catatan.token_masuk:,} · keluar {catatan.token_keluar or 0:,}")
@@ -941,16 +806,14 @@ def tampilkan_kartu_kuota(catatan: CatatanAnalisis, status: StatusKuota) -> None
             k3.metric("Token", "—")
         k4.metric("Reset kuota", status.reset.strftime("%H:%M WITA"), help=f"Dalam {_sisa_waktu(status.reset)}")
 
-        rincian = []
-        if not catatan.dari_cache and catatan.percobaan:
-            label = {"ok": "berhasil"}
-            rincian.append("Percobaan: " + " → ".join(label.get(p, p.replace("_", " ")) for p in catatan.percobaan))
+        if catatan.model_aktif:
+            st.markdown("**Model yang menjawab:** " + " · ".join(f"{t}: `{m}`" for t, m in catatan.model_aktif.items()))
+        rincian = list(catatan.jejak)
         if status.terblokir_hingga:
             alasan = "kuota habis" if status.alasan_blokir == KUOTA_HARIAN else "server Gemini sedang penuh"
             rincian.append(f"Analisis baru ditahan hingga {status.terblokir_hingga.strftime('%H:%M WITA')} ({alasan}).")
         if not catatan.berhasil:
-            jenis = next((p for p in reversed(catatan.percobaan) if p != "ok"), "lainnya")
-            rincian.append(SARAN_GALAT.get(jenis, SARAN_GALAT["lainnya"]))
+            rincian.append(SARAN_GALAT.get(catatan.jenis_gagal, SARAN_GALAT["lainnya"]))
         if rincian:
             st.caption("  \n".join(rincian))
         st.caption(
@@ -1024,6 +887,13 @@ with st.sidebar:
         format="%.2f",
         help="Masukkan Gross Tonnage kapal.",
     )
+    pelayar = st.number_input(
+        "Jumlah pelayar (opsional)",
+        min_value=0,
+        value=0,
+        step=1,
+        help="Penumpang dan awak. Dipakai untuk menghitung minimum jaket penolong. Isi 0 bila belum diketahui.",
+    )
 
     if standar_pilihan == "Custom":
         standar_teks = st.text_area(
@@ -1061,7 +931,7 @@ render_html(
     <p>Telaah awal General Arrangement, LSA Plan, dan Fire Control Plan berbasis AI —
     dari lambung hingga jalur evakuasi, dalam satu panel kendali.</p>
     <div class="hero-chips">
-    <span class="chip">ENGINE <b>GEMINI 3.8 FLASH</b></span>
+    <span class="chip">ENGINE <b>GEMINI FLASH + CADANGAN OTOMATIS</b></span>
     <span class="chip">STANDAR <b>NCVS · HSC · TRADISIONAL · KLM</b></span>
     <span class="chip">SCOPE <b>GA · LSA · FCP</b></span>
     <span class="chip">OUTPUT <b>PDF REPORT</b></span>
@@ -1099,7 +969,7 @@ siap_analisis = (
     bool(api_key) and data_pdf is not None and aturan_lengkap
     and bool(lingkup_pemeriksaan) and profil_lengkap
 )
-sudah_ada_hasil = "hasil_analisis" in st.session_state
+sudah_ada_hasil = "hasil" in st.session_state
 
 
 def kelas_step(selesai: bool, aktif: bool) -> str:
@@ -1156,8 +1026,8 @@ elif not dasar_ok:
 elif not standar_ok:
     nama_file = NAMA_FILE_STANDAR[standar_pilihan]
     st.error(
-        f"PDF aturan untuk standar **{standar_pilihan}** tidak ditemukan. "
-        f"Tambahkan file `{nama_file}` pada folder Google Drive yang dibagikan."
+        f"Aturan untuk standar **{standar_pilihan}** tidak ditemukan. "
+        f"Tambahkan file `{nama_file}` atau versi `.md`-nya pada folder Google Drive yang dibagikan."
     )
 if melebihi_batas:
     st.error(
@@ -1169,8 +1039,7 @@ judul_seksi("Jalankan Analisis")
 
 PENCATAT = pencatat_kuota()
 
-if st.button("🔍 Analisis Rancang Bangun", type="primary", use_container_width=True):
-    status_awal = PENCATAT.status(MODEL_GEMINI)
+if st.button("🔍 Analisis Rancang Bangun", type="primary", width="stretch"):
     masalah_pdf = periksa_pdf(data_pdf) if data_pdf is not None else None
     if not api_key:
         st.warning("Gemini API key belum dikonfigurasi pada sistem. Hubungi administrator.")
@@ -1187,108 +1056,144 @@ if st.button("🔍 Analisis Rancang Bangun", type="primary", use_container_width
     elif standar_pilihan == "Custom" and not standar_teks.strip():
         st.warning("Masukkan teks standar custom terlebih dahulu.")
     else:
-        checklist = []
-        if "Life Saving Appliance (LSA)" in lingkup_pemeriksaan:
-            checklist.append(f"CHECKLIST LSA:\n{CHECKLIST_LSA}")
-        if "Fire Control Plan (FCP)" in lingkup_pemeriksaan:
-            checklist.append(f"CHECKLIST FIRE CONTROL PLAN:\n{CHECKLIST_FCP}")
-        prompt = buat_prompt(
-            standar_pilihan,
-            standar_teks.strip(),
-            lingkup_pemeriksaan,
-            f"{aturan_tambahan.strip()}\n\n" + "\n\n".join(checklist),
-            jenis_kapal,
-            loa_meter,
-            gt,
-            unggahan.name,
-            NAMA_ATURAN_LIST,
+        panduan = {
+            "Rancang bangun umum": "Pembagian ruang, akses, tangga, pintu, dan jalur evakuasi.",
+            "Life Saving Appliance (LSA)": CHECKLIST_LSA,
+            "Fire Control Plan (FCP)": CHECKLIST_FCP,
+        }
+        teks_panduan = "\n\n".join(panduan[nama] for nama in lingkup_pemeriksaan)
+        profil = f"{jenis_kapal}; LOA {loa_meter:.2f} m; GT {gt:.2f}; pelayar {pelayar or 'tidak diketahui'}"
+        kunci_ekstraksi = kunci_cache("ekstraksi", data_pdf)
+        kunci = kunci_cache(
+            "pencocokan", data_pdf, standar_pilihan, standar_teks.strip(), aturan_tambahan.strip(), profil,
+            teks_panduan, *(f"{file['id']}|{file.get('modifiedTime')}" for file in ATURAN_DRIVE),
         )
-        kunci = kunci_cache(data_pdf, ATURAN_DRIVE, prompt)
+        # Disimpan bersama hasil agar laporan tidak berubah saat isian sidebar diganti.
+        meta = {
+            "nama_dokumen": unggahan.name, "standar": standar_pilihan, "jenis_kapal": jenis_kapal,
+            "loa_meter": loa_meter, "gt": gt, "pelayar": int(pelayar), "nama_aturan": NAMA_ATURAN_LIST,
+        }
         hasil_cache = ambil_dari_cache(kunci)
 
         if hasil_cache is not None:
             # Dokumen dan pengaturan identik sudah pernah dianalisis: tidak perlu memakai kuota.
-            st.session_state["hasil_analisis"] = hasil_cache
-            st.session_state["nama_dokumen"] = unggahan.name
-            st.session_state["catatan_kuota"] = CatatanAnalisis(berhasil=True, dari_cache=True)
+            st.session_state["hasil"] = {**hasil_cache, "meta": meta}
+            st.session_state["catatan_kuota"] = CatatanAnalisis(
+                berhasil=True, dari_cache=True, model_aktif=dict(hasil_cache["model_aktif"])
+            )
             st.rerun()
-        elif status_awal.terblokir_hingga is not None:
-            alasan = (
-                "Kuota analisis harian Gemini sudah habis."
-                if status_awal.alasan_blokir == KUOTA_HARIAN
-                else "Server Gemini baru saja penuh; analisis ditahan sebentar agar kuota tidak terbuang."
-            )
-            st.session_state["catatan_kuota"] = CatatanAnalisis(
-                berhasil=False,
-                pesan=f"{alasan} Coba lagi setelah {status_awal.terblokir_hingga.strftime('%H:%M WITA')} "
-                      f"(sekitar {_sisa_waktu(status_awal.terblokir_hingga)}). Permintaan tidak dikirim.",
-            )
-        elif status_awal.sisa <= 0:
-            st.session_state["catatan_kuota"] = CatatanAnalisis(
-                berhasil=False,
-                pesan=f"Perkiraan kuota hari ini sudah habis ({status_awal.terpakai}/{status_awal.batas}). "
-                      f"Kuota direset pukul {status_awal.reset.strftime('%H:%M WITA')}. Permintaan tidak dikirim.",
-            )
         else:
             catatan = CatatanAnalisis(berhasil=False)
             with st.spinner("Analyzing design..."):
-                status_retry = st.empty()
-
-                def tampilkan_status_retry(percobaan_gagal: int, total: int, jeda: float, info: InfoGalat) -> None:
-                    status_retry.warning(
-                        f"{info.pesan} Percobaan {percobaan_gagal}/{total} gagal; "
-                        f"mencoba ulang dalam {jeda:.0f} detik..."
-                    )
-
+                status_model = st.empty()
                 try:
-                    DATA_ATURAN = [
-                        unduh_pdf_drive(str(file["id"]), str(file.get("modifiedTime", "")))
-                        for file in ATURAN_DRIVE
-                    ]
+                    aturan: list[SumberAturan] = []
+                    for file in ATURAN_DRIVE:
+                        id_, versi, nama = str(file["id"]), str(file.get("modifiedTime", "")), str(file["name"])
+                        data_aturan = unduh_pdf_drive(id_, versi)
+                        if nama.lower().endswith(".md"):
+                            aturan.append(siapkan_aturan_markdown(nama, data_aturan, lingkup_pemeriksaan))
+                            continue
+                        dasar = nama.casefold() in {n.casefold() for n in NAMA_FILE_ATURAN_DASAR}
+                        aturan.append(siapkan_aturan(
+                            nama, data_aturan, teks_pdf_drive(id_, versi),
+                            lingkup_pemeriksaan, jenis_kapal, 40_000 if dasar else 120_000,
+                        ))
                 except Exception as error:
-                    LOGGER.warning("Unduh aturan Drive gagal: %s", error)
-                    DATA_ATURAN = None
-                    catatan.pesan = "PDF aturan tidak dapat diunduh dari Google Drive. Permintaan ke Gemini tidak dikirim."
+                    LOGGER.warning("Menyiapkan aturan Drive gagal: %s", error)
+                    aturan = []
+                    catatan.pesan = "File aturan tidak dapat dibaca dari Google Drive. Permintaan ke Gemini tidak dikirim."
 
-                if DATA_ATURAN is not None:
+                if aturan:
+                    aturan.reverse()  # aturan standar didahulukan daripada aturan dasar
+                    if standar_pilihan == "Custom":
+                        aturan.insert(0, SumberAturan("Custom", {"Custom": standar_teks.strip()}))
+                    if aturan_tambahan.strip():
+                        aturan.append(SumberAturan("Tambahan", {"Tambahan": aturan_tambahan.strip()}))
+                    ekstraksi, model_ekstraksi = ambil_dari_cache(kunci_ekstraksi) or (None, None)
+                    if model_ekstraksi:
+                        catatan.model_aktif["Tahap 1"] = model_ekstraksi
+                        catatan.jejak.append("Tahap 1: diambil dari cache")
                     try:
-                        hasil = analisis_dokumen(
-                            api_key,
-                            data_pdf,
-                            DATA_ATURAN,
-                            prompt,
-                            PENCATAT,
-                            catatan,
-                            saat_retry=tampilkan_status_retry,
+                        ekstraksi, pencocokan = jalankan_dua_tahap(
+                            buat_klien(api_key), data_pdf, aturan, lingkup_pemeriksaan, profil, teks_panduan,
+                            PENCATAT, catatan,
+                            saat_status=status_model.info,
+                            ekstraksi=ekstraksi,
+                            saat_ekstraksi=lambda e: simpan_ke_cache(
+                                kunci_ekstraksi, (e, catatan.model_aktif["Tahap 1"])
+                            ),
                         )
                         catatan.berhasil = True
+                        hasil = {
+                            "ekstraksi": ekstraksi, "pencocokan": pencocokan,
+                            "model_aktif": dict(catatan.model_aktif),
+                        }
                         simpan_ke_cache(kunci, hasil)
-                        st.session_state["hasil_analisis"] = hasil
-                        st.session_state["nama_dokumen"] = unggahan.name
+                        st.session_state["hasil"] = {**hasil, "meta": meta}
                     except AnalisisGagal as gagal:
                         catatan.pesan = gagal.info.pesan
+                        catatan.jenis_gagal = gagal.info.jenis
                         catatan.detail_teknis = gagal.detail
                     except Exception as error:  # galat tak terduga di luar panggilan Gemini
                         LOGGER.exception("Analisis gagal tak terduga")
                         catatan.pesan = "Terjadi galat tak terduga di aplikasi."
                         catatan.detail_teknis = str(error)
-                status_retry.empty()
+                status_model.empty()
             st.session_state["catatan_kuota"] = catatan
             if catatan.berhasil:
                 st.rerun()
 
 if "catatan_kuota" in st.session_state:
-    tampilkan_kartu_kuota(st.session_state["catatan_kuota"], PENCATAT.status(MODEL_GEMINI))
+    catatan_terakhir = st.session_state["catatan_kuota"]
+    model_terakhir = next(reversed(catatan_terakhir.model_aktif.values()), DAFTAR_MODEL[0])
+    tampilkan_kartu_kuota(catatan_terakhir, PENCATAT.status(model_terakhir))
 
-if "hasil_analisis" in st.session_state:
+if "hasil" in st.session_state:
+    hasil = st.session_state["hasil"]
+    meta = hasil["meta"]
+    ekstraksi: HasilEkstraksi = hasil["ekstraksi"]
+    pencocokan: HasilPencocokan = hasil["pencocokan"]
+
+    judul_seksi("Ambang Minimum Aturan")
+    st.caption(
+        "Jumlah minimum yang dibandingkan dengan hasil baca gambar. Sesuaikan atau tambah baris dari aturan "
+        "yang berlaku; perbandingan dihitung ulang tanpa memakai kuota."
+    )
+    bawaan = ambang_bawaan(meta["standar"], meta["jenis_kapal"], meta["loa_meter"], meta["pelayar"])
+    baris_ambang = [{"Kategori": k, "Minimum": a.minimum, "Dasar aturan": a.dasar} for k, a in bawaan.items()]
+    baris_ambang += [
+        {"Kategori": k, "Minimum": None, "Dasar aturan": ""}
+        for k in sorted({i.kategori for i in pencocokan.item} - set(bawaan) - {"LAINNYA"})
+    ]
+    ambang_diisi = st.data_editor(
+        baris_ambang or [{"Kategori": "PELAMPUNG_PENOLONG", "Minimum": None, "Dasar aturan": ""}],
+        num_rows="dynamic",
+        width="stretch",
+        # Kunci mengikuti hasil agar suntingan lama tidak terbawa ke dokumen lain.
+        key="ambang_" + kunci_cache(json.dumps(meta), pencocokan.model_dump_json())[:12],
+        column_config={
+            "Kategori": st.column_config.SelectboxColumn(
+                options=[k for k in KATEGORI if k != "LAINNYA"], format_func=nama_kategori, required=True
+            ),
+            "Minimum": st.column_config.NumberColumn(min_value=0, step=1),
+        },
+    )
+    ambang = {
+        b["Kategori"]: Ambang(int(b["Minimum"]), b.get("Dasar aturan") or "Diisi pengguna")
+        for b in ambang_diisi if b.get("Kategori") and b.get("Minimum") is not None
+    }
+    verifikasi = verifikasi_jumlah(pencocokan.item, ambang, ekstraksi.legend)
+    laporan = susun_laporan(ekstraksi, pencocokan, verifikasi, meta["loa_meter"], hasil["model_aktif"])
+
     judul_seksi("Laporan Hasil Analisis AI")
-    st.caption(f"Sumber dokumen: {st.session_state['nama_dokumen']}")
+    st.caption(f"Sumber dokumen: {meta['nama_dokumen']}")
     with st.container(border=True):
-        st.markdown(st.session_state["hasil_analisis"])
+        st.markdown(laporan)
 
     st.download_button(
         "⬇ Unduh hasil sebagai Markdown",
-        data=st.session_state["hasil_analisis"],
+        data=laporan,
         file_name="hasil_evaluasi_kapal.md",
         mime="text/markdown",
     )
@@ -1296,13 +1201,13 @@ if "hasil_analisis" in st.session_state:
     if REPORTLAB_TERSEDIA:
         try:
             laporan_pdf = buat_laporan_pdf(
-                hasil=st.session_state["hasil_analisis"],
-                nama_dokumen=st.session_state["nama_dokumen"],
-                standar=standar_pilihan,
-                jenis_kapal=jenis_kapal,
-                loa_meter=loa_meter,
-                gt=gt,
-                nama_aturan=NAMA_ATURAN_LIST,
+                hasil=laporan,
+                nama_dokumen=meta["nama_dokumen"],
+                standar=meta["standar"],
+                jenis_kapal=meta["jenis_kapal"],
+                loa_meter=meta["loa_meter"],
+                gt=meta["gt"],
+                nama_aturan=meta["nama_aturan"],
             )
             st.download_button(
                 "⬇ Unduh laporan PDF",
@@ -1320,19 +1225,21 @@ if "hasil_analisis" in st.session_state:
         )
 
 with slot_kuota_sidebar.container():
-    status_kuota = PENCATAT.status(MODEL_GEMINI)
     st.subheader("Kuota Gemini Hari Ini")
-    st.progress(min(1.0, status_kuota.terpakai / max(1, status_kuota.batas)))
-    st.caption(
-        f"Terpakai **{status_kuota.terpakai}/{status_kuota.batas}** · sisa **{status_kuota.sisa}** (perkiraan)  \n"
-        f"Reset {status_kuota.reset.strftime('%d %b %H:%M WITA')} · {_sisa_waktu(status_kuota.reset)} lagi"
-    )
-    if status_kuota.terblokir_hingga:
-        st.warning(
-            ("Kuota habis" if status_kuota.alasan_blokir == KUOTA_HARIAN else "Server Gemini penuh")
-            + f": analisis ditahan hingga {status_kuota.terblokir_hingga.strftime('%H:%M WITA')}.",
-            icon="⏳",
+    for nama_model in DAFTAR_MODEL:
+        status_kuota = PENCATAT.status(nama_model)
+        catatan_blokir = ""
+        if status_kuota.terblokir_hingga:
+            alasan = "kuota habis" if status_kuota.alasan_blokir == KUOTA_HARIAN else "server penuh"
+            catatan_blokir = f" · ⏳ {alasan} hingga {status_kuota.terblokir_hingga.strftime('%H:%M WITA')}"
+        st.progress(
+            min(1.0, status_kuota.terpakai / max(1, status_kuota.batas)),
+            text=f"{nama_model}: sisa {status_kuota.sisa}/{status_kuota.batas}{catatan_blokir}",
         )
+    st.caption(
+        f"Perkiraan; satu analisis memakai 2 permintaan. Reset {status_kuota.reset.strftime('%d %b %H:%M WITA')} "
+        f"· {_sisa_waktu(status_kuota.reset)} lagi"
+    )
 
 render_html(
     """

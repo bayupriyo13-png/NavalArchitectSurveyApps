@@ -176,6 +176,9 @@ class CatatanAnalisis:
     token_keluar: int | None = None
     pesan: str = ""
     detail_teknis: str = ""
+    jenis_gagal: str = LAINNYA
+    model_aktif: dict[str, str] = field(default_factory=dict)  # tahap -> model yang berhasil menjawab
+    jejak: list[str] = field(default_factory=list)  # urutan model yang dicoba, untuk ditampilkan
 
     @property
     def kuota_dipakai(self) -> int:
