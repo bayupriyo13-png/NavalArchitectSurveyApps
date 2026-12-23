@@ -188,3 +188,13 @@ def test_kapasitas_bukan_jumlah(label, tercetak, jumlah):
     satu = item(tercetak=tercetak)
     satu.label = label
     assert a.jumlah_satu_item(satu) == jumlah
+
+
+@pytest.mark.parametrize("standar, jenis, ada", [
+    ("Kapal Layar Motor (KLM)", ("Penumpang",), True),
+    ("Kapal Layar Motor (KLM)", ("Barang", "PASSENGER SHIP"), True),
+    ("Kapal Layar Motor (KLM)", ("Barang", "CARGO SHIP"), False),
+    ("NCVS", ("Penumpang",), False),
+])
+def test_peringatan_klm_untuk_kapal_penumpang(standar, jenis, ada):
+    assert bool(a.peringatan_lingkup(standar, *jenis)) is ada

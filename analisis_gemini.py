@@ -738,12 +738,26 @@ def banding_loa(teks_gambar: str, loa_meter: float) -> str:
     return f"BERBEDA dengan isian pengguna ({loa_meter:.2f} m)"
 
 
+def peringatan_lingkup(standar: str, *jenis_kapal: str) -> str:
+    """Teks peringatan bila KLM dipakai untuk kapal penumpang, atau "" bila tidak ada masalah.
+
+    `jenis_kapal` dapat berisi pilihan pengguna dan tipe kapal pada title block.
+    """
+    if "KLM" in standar and any(re.search(r"(?i)penumpang|passenger", j) for j in jenis_kapal):
+        return (
+            "Aturan KLM hanya berlaku untuk kapal pengangkut barang dan/atau hewan, bukan penumpang "
+            "(PY.66/1/2-02 Pasal 1 huruf a). Periksa kembali standar atau jenis kapal yang dipilih."
+        )
+    return ""
+
+
 def susun_laporan(
     ekstraksi: HasilEkstraksi,
     pencocokan: HasilPencocokan,
     verifikasi: list[BarisVerifikasi],
     loa_meter: float,
     model_aktif: dict[str, str],
+    peringatan: str = "",
 ) -> str:
     tb = ekstraksi.title_block
     item = buang_duplikat(pencocokan.item)
@@ -754,7 +768,8 @@ def susun_laporan(
 
     bagian = [
         "## Ringkasan Eksekutif",
-        f"- Item yang terlihat pada gambar: {len(item)} simbol.\n"
+        (f"- **PERINGATAN:** {peringatan}\n" if peringatan else "")
+        + f"- Item yang terlihat pada gambar: {len(item)} simbol.\n"
         f"- Temuan: {tidak_sesuai} tidak sesuai, {len(masalah) - tidak_sesuai} perlu verifikasi atau tidak terlihat.\n"
         f"- Jumlah di bawah minimum aturan: {', '.join(kurang) or 'tidak ada pada kategori yang punya ambang'}.\n"
         f"- Model yang menjawab: {', '.join(f'{t} = {m}' for t, m in model_aktif.items()) or '-'}.",

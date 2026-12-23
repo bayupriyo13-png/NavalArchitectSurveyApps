@@ -46,6 +46,7 @@ from analisis_gemini import (
     buat_klien,
     jalankan_dua_tahap,
     nama_kategori,
+    peringatan_lingkup,
     siapkan_aturan,
     siapkan_aturan_markdown,
     susun_laporan,
@@ -1029,6 +1030,8 @@ elif not standar_ok:
         f"Aturan untuk standar **{standar_pilihan}** tidak ditemukan. "
         f"Tambahkan file `{nama_file}` atau versi `.md`-nya pada folder Google Drive yang dibagikan."
     )
+if peringatan := peringatan_lingkup(standar_pilihan, jenis_kapal):
+    st.warning(peringatan)
 if melebihi_batas:
     st.error(
         f"Total dokumen utama dan {NAMA_ATURAN} melebihi {MAX_TOTAL_PDF_MB} MB. "
@@ -1184,7 +1187,10 @@ if "hasil" in st.session_state:
         for b in ambang_diisi if b.get("Kategori") and b.get("Minimum") is not None
     }
     verifikasi = verifikasi_jumlah(pencocokan.item, ambang, ekstraksi.legend)
-    laporan = susun_laporan(ekstraksi, pencocokan, verifikasi, meta["loa_meter"], hasil["model_aktif"])
+    laporan = susun_laporan(
+        ekstraksi, pencocokan, verifikasi, meta["loa_meter"], hasil["model_aktif"],
+        peringatan_lingkup(meta["standar"], meta["jenis_kapal"], ekstraksi.title_block.tipe_kapal),
+    )
 
     judul_seksi("Laporan Hasil Analisis AI")
     st.caption(f"Sumber dokumen: {meta['nama_dokumen']}")
